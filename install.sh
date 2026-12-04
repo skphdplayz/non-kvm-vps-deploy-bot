@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ==========================================
-# ALOOZ HOSTING - ONE CLICK INSTALLER
+# ALOOZ HOSTING - ONE CLICK INSTALLER & PANEL
 # ==========================================
 GITHUB_INSTALLER_URL="https://raw.githubusercontent.com/skphdplayz/non-kvm-vps-deploy-bot/main/install.sh"
 APP_DIR="/opt/alooz-vps-deploy-bot"
@@ -16,42 +16,46 @@ show_splash() {
   printf '\033[96m\n\n'
   for ((i=0; i<len; i++)); do
     printf "%s" "${text:$i:1}"
-    sleep 0.08
+    sleep 0.05
   done
   printf '\033[0m\n'
   printf '\033[92m     VPS DEPLOYMENT SYSTEM\033[0m\n\n'
   sleep 0.5
 }
-show_splash
 
 # Check Root
 [[ $EUID -eq 0 ]] || { echo -e "\033[91m❌ Error: Run this installer with sudo/root.\033[0m"; exit 1; }
 
-# Check URL
-[[ "$GITHUB_INSTALLER_URL" != *YOUR_GITHUB_USERNAME* ]] || { echo -e "\033[91m❌ Error: Edit GITHUB_INSTALLER_URL at the top of install.sh first.\033[0m"; exit 1; }
+show_splash
+
+echo -e "\033[93m--- INITIAL SETUP ---\033[0m"
+echo "Please provide the initial Discord credentials to setup the bot."
+read -rsp 'Discord Bot Token: ' BOT_TOKEN; echo ""
+read -rp 'Owner Discord User ID: ' OWNER_ID
+
+[[ -n "$BOT_TOKEN" && -n "$OWNER_ID" ]] || { echo -e "\033[91m❌ Token and Owner ID are required.\033[0m"; exit 1; }
+[[ "$OWNER_ID" =~ ^[0-9]{17,20}$ ]] || { echo -e "\033[91m❌ Owner ID must be 17-20 digits.\033[0m"; exit 1; }
 
 export DEBIAN_FRONTEND=noninteractive
 
-echo -e "\033[93m[1/6] Updating system and installing dependencies...\033[0m"
-apt-get update -y || true
-apt-get install -y curl ca-certificates python3 || true
+echo -e "\n\033[93m[1/5] Updating system and installing dependencies...\033[0m"
+apt-get update -y >/dev/null 2>&1 || true
+apt-get install -y curl ca-certificates python3 >/dev/null 2>&1 || true
 
-# Install Node.js 22 if not present
 if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.node.split(".")[0])')" -lt 20 ]]; then
-  echo -e "\033[93m[2/6] Installing Node.js 22...\033[0m"
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
+  echo -e "\033[93m[2/5] Installing Node.js 22...\033[0m"
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null 2>&1
+  apt-get install -y nodejs >/dev/null 2>&1
 else
-  echo -e "\033[92m[2/6] Node.js is already installed.\033[0m"
+  echo -e "\033[92m[2/5] Node.js is already installed.\033[0m"
 fi
 
-# Create system user
 if ! id aloozbot >/dev/null 2>&1; then
   useradd --system --create-home --home-dir /var/lib/aloozbot --shell /usr/sbin/nologin aloozbot
 fi
 install -d -o aloozbot -g aloozbot -m 700 "$APP_DIR" "$APP_DIR/data" "$APP_DIR/keys"
 
-echo -e "\033[93m[3/6] Extracting Bot Source Code...\033[0m"
+echo -e "\033[93m[3/5] Extracting Bot Source Code...\033[0m"
 cat > "$APP_DIR/bot.js" <<'ALOOZ_BOT_SOURCE'
 //__ALOOZ_BOT_SOURCE_START__
 // ALOOZ VPS Deploy Bot
@@ -451,46 +455,30 @@ process.on('SIGTERM', shutdown);
 //__ALOOZ_BOT_SOURCE_END__
 ALOOZ_BOT_SOURCE
 
-echo -e "\033[93m[4/6] Configuring Environment Variables...\033[0m"
 chown aloozbot:aloozbot "$APP_DIR/bot.js"
 chmod 640 "$APP_DIR/bot.js"
 node --check "$APP_DIR/bot.js" || { echo -e "\033[91m❌ Bot source code syntax error!\033[0m"; exit 1; }
 
-if [[ ! -f "$APP_DIR/.env" ]]; then
-  echo ""
-  read -rsp 'Discord Bot Token: ' BOT_TOKEN; echo ""
-  read -rp 'Owner Discord User ID: ' OWNER_ID
-  read -rp 'Admin Discord User IDs (comma-separated, optional): ' ADMIN_IDS
-  
-  [[ -n "$BOT_TOKEN" && -n "$OWNER_ID" ]] || { echo -e "\033[91m❌ Token and Owner ID are required.\033[0m"; exit 1; }
-  [[ "$OWNER_ID" =~ ^[0-9]{17,20}$ ]] || { echo -e "\033[91m❌ Owner ID must be 17-20 digits.\033[0m"; exit 1; }
-  
-  cat > "$APP_DIR/.env" <<EOF
+echo -e "\033[93m[4/5] Configuring Environment & Dependencies...\033[0m"
+cat > "$APP_DIR/.env" <<EOF
 DISCORD_TOKEN=$BOT_TOKEN
 OWNER_ID=$OWNER_ID
-ADMIN_IDS=$ADMIN_IDS
 DATA_FILE=./data/database.json
 SSH_READY_TIMEOUT_MS=20000
 SSH_COMMAND_TIMEOUT_MS=30000
 SSHX_INSTALL_TIMEOUT_MS=120000
 MAX_SSHX_SESSIONS_PER_USER=2
 EOF
-  unset BOT_TOKEN
-  chmod 600 "$APP_DIR/.env"; chown aloozbot:aloozbot "$APP_DIR/.env"
-  echo -e "\033[92m✅ .env file created successfully.\033[0m"
-else
-  echo -e "\033[92m✅ Existing credentials found; keeping them.\033[0m"
-fi
+chmod 600 "$APP_DIR/.env"; chown aloozbot:aloozbot "$APP_DIR/.env"
 
-echo -e "\033[93m[5/6] Installing Node.js Dependencies...\033[0m"
 cat > "$APP_DIR/package.json" <<'EOF'
 {"name":"alooz-vps-deploy-bot","version":"1.0.0","private":true,"main":"bot.js","engines":{"node":">=20"},"dependencies":{"discord.js":"^14.27.0","dotenv":"^16.4.7","ssh2":"^1.16.0"}}
 EOF
 chown aloozbot:aloozbot "$APP_DIR/package.json"
 cd "$APP_DIR"
-runuser -u aloozbot -- npm install --omit=dev || { echo -e "\033[91m❌ NPM Install failed!\033[0m"; exit 1; }
+runuser -u aloozbot -- npm install --omit=dev >/dev/null 2>&1 || { echo -e "\033[91m❌ NPM Install failed!\033[0m"; exit 1; }
 
-echo -e "\033[93m[6/6] Setting up Systemd Service & Panel...\033[0m"
+echo -e "\033[93m[5/5] Setting up Systemd Service & Panel...\033[0m"
 cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
 [Unit]
 Description=ALOOZ VPS Deploy Discord Bot
@@ -520,34 +508,36 @@ APP_DIR="/opt/alooz-vps-deploy-bot"
 SERVICE="alooz-vps-bot"
 ENV_FILE="$APP_DIR/.env"
 INSTALLER_URL="__INSTALLER_URL__"
+
 need_root() { [[ $EUID -eq 0 ]] || { echo 'Run: sudo alooz-panel'; exit 1; }; }
 pause() { echo; read -rp 'Press Enter to continue...' _; }
+
 while true; do
   clear 2>/dev/null || true
   printf '\033[96m'
+  echo '=========================================='
   echo '       A L O O Z   H O S T I N G'
+  echo '=========================================='
   printf '\033[0m'
-  echo '      VPS DEPLOY BOT MANAGEMENT PANEL'
-  echo '[1] Reset Owner ID & Bot Token'
-  echo '[2] Bot Status'
-  echo '[3] Update System'
-  echo '[4] Restart Bot'
-  echo '[5] Uninstall Full System'
-  echo '[0] Exit'
+  echo ' [1] Reset Owner ID & Bot Token'
+  echo ' [2] Bot Status'
+  echo ' [3] Restart Bot'
+  echo ' [4] Update Bot'
+  echo ' [5] Uninstall Full System'
+  echo ' [0] Exit'
+  echo '=========================================='
   read -rp 'Select option: ' choice
   case "$choice" in
     1)
       need_root
       read -rsp 'New Discord Bot Token: ' token; echo
       read -rp 'New Owner Discord User ID: ' owner
-      read -rp 'New Admin IDs (blank keeps current): ' admins
       if [[ -z "$token" || ! "$owner" =~ ^[0-9]{17,20}$ ]]; then echo 'Invalid token or Owner ID.'; pause; continue; fi
-      python3 - "$ENV_FILE" "$token" "$owner" "$admins" <<'PYENV'
+      python3 - "$ENV_FILE" "$token" "$owner" <<'PYENV'
 import sys
-p, token, owner, admins = sys.argv[1:]
+p, token, owner = sys.argv[1:]
 lines=open(p,encoding='utf-8').read().splitlines()
 vals={'DISCORD_TOKEN':token,'OWNER_ID':owner}
-if admins: vals['ADMIN_IDS']=admins
 seen=set(); out=[]
 for line in lines:
     if '=' in line and not line.lstrip().startswith('#'):
@@ -558,19 +548,24 @@ for k,v in vals.items():
     if k not in seen: out.append(k+'='+v)
 open(p,'w',encoding='utf-8').write('\n'.join(out)+'\n')
 PYENV
-      chmod 600 "$ENV_FILE"
-      chown aloozbot:aloozbot "$ENV_FILE"
+      chmod 600 "$ENV_FILE"; chown aloozbot:aloozbot "$ENV_FILE"
       systemctl restart "$SERVICE"
-      echo 'Credentials updated; bot restarted.'
+      echo -e "\033[92m✅ Credentials updated; bot restarted.\033[0m"
       pause
       ;;
     2)
       systemctl --no-pager --full status "$SERVICE" || true
-      journalctl -u "$SERVICE" -n 25 --no-pager || true
       pause
       ;;
     3)
       need_root
+      systemctl restart "$SERVICE"
+      echo -e "\033[92m✅ Bot Restarted Successfully.\033[0m"
+      pause
+      ;;
+    4)
+      need_root
+      echo 'Fetching latest update...'
       tmp="$APP_DIR/installer-update.sh"
       curl -fsSL --retry 3 "$INSTALLER_URL" -o "$tmp"
       newbot="$APP_DIR/bot.js.new"
@@ -579,27 +574,21 @@ PYENV
       if [[ ! -s "$newbot" ]]; then rm -f "$newbot"; echo 'Could not extract bot source.'; pause; continue; fi
       node --check "$newbot"
       chown aloozbot:aloozbot "$newbot"; chmod 640 "$newbot"; mv "$newbot" "$APP_DIR/bot.js"
-      cd "$APP_DIR"; runuser -u aloozbot -- npm install --omit=dev
+      cd "$APP_DIR"; runuser -u aloozbot -- npm install --omit=dev >/dev/null 2>&1
       systemctl restart "$SERVICE"
-      echo 'Bot updated and restarted.'
-      pause
-      ;;
-    4)
-      need_root
-      systemctl restart "$SERVICE"
-      systemctl --no-pager --full status "$SERVICE" || true
+      echo -e "\033[92m✅ Bot updated to latest version.\033[0m"
       pause
       ;;
     5)
       need_root
-      echo 'This permanently deletes bot code, token, customer VPS registry and stored SSH keys.'
+      echo -e "\033[91mWARNING: This will permanently delete the bot, database, and tokens.\033[0m"
       read -rp 'Type DELETE ALOOZ to confirm: ' confirm
       if [[ "$confirm" == 'DELETE ALOOZ' ]]; then
         systemctl disable --now "$SERVICE" 2>/dev/null || true
         rm -f "/etc/systemd/system/${SERVICE}.service" /usr/local/bin/alooz-panel
         systemctl daemon-reload
         rm -rf "$APP_DIR"
-        echo 'ALOOZ VPS Deploy Bot completely removed.'
+        echo -e "\033[92m✅ ALOOZ VPS Deploy Bot completely removed.\033[0m"
         exit 0
       else
         echo 'Uninstall cancelled.'
@@ -615,13 +604,9 @@ PANEL
 sed -i "s|__INSTALLER_URL__|$GITHUB_INSTALLER_URL|g" /usr/local/bin/alooz-panel
 chmod 755 /usr/local/bin/alooz-panel
 systemctl daemon-reload
-systemctl enable --now "$SERVICE"
+systemctl enable --now "$SERVICE" >/dev/null 2>&1
 
-echo ""
-echo -e "\033[92m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-echo -e "\033[92m✓ ALOOZ HOSTING VPS DEPLOY BOT INSTALLED\033[0m"
-echo -e "\033[92m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
-echo -e "Management panel: \033[96msudo alooz-panel\033[0m"
-echo -e "Bot service:      \033[96msystemctl status $SERVICE\033[0m"
-echo -e "Live logs:        \033[96mjournalctl -u $SERVICE -f\033[0m"
-echo -e "\033[92m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m"
+echo -e "\n\033[92m✓ ALOOZ HOSTING INSTALLED SUCCESSFULLY!\033[0m"
+echo -e "Launching Management Panel in 2 seconds..."
+sleep 2
+exec alooz-panel
