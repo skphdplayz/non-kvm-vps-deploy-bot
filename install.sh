@@ -2,12 +2,13 @@
 set -Eeuo pipefail
 
 # ==========================================
-# ALOOZ HOSTING - ONE CLICK INSTALLER (NON-SYSTEMD)
+# ALOOZ HOSTING - ONE CLICK INSTALLER (NON-SYSTEMD FIXED)
 # ==========================================
 GITHUB_INSTALLER_URL="https://raw.githubusercontent.com/skphdplayz/non-kvm-vps-deploy-bot/main/install.sh"
 APP_DIR="/opt/alooz-vps-deploy-bot"
 SERVICE="alooz-vps-bot"
 
+# Animated Splash Screen
 show_splash() {
   clear 2>/dev/null || true
   local text="ALOOZ HOSTING"
@@ -20,7 +21,9 @@ show_splash() {
   sleep 0.5
 }
 
+# Check Root
 [[ $EUID -eq 0 ]] || { echo -e "\033[91m❌ Error: Run this installer with sudo/root.\033[0m"; exit 1; }
+
 show_splash
 
 echo -e "\033[93m--- INITIAL SETUP ---\033[0m"
