@@ -2,13 +2,11 @@
 set -Eeuo pipefail
 
 # ==========================================
-# ALOOZ HOSTING - ONE CLICK INSTALLER (NON-SYSTEMD FIXED)
+# ALOOZ HOSTING - ONE CLICK INSTALLER
 # ==========================================
 GITHUB_INSTALLER_URL="https://raw.githubusercontent.com/skphdplayz/non-kvm-vps-deploy-bot/main/install.sh"
 APP_DIR="/opt/alooz-vps-deploy-bot"
-SERVICE="alooz-vps-bot"
 
-# Animated Splash Screen
 show_splash() {
   clear 2>/dev/null || true
   local text="ALOOZ HOSTING"
@@ -21,9 +19,7 @@ show_splash() {
   sleep 0.5
 }
 
-# Check Root
 [[ $EUID -eq 0 ]] || { echo -e "\033[91m❌ Error: Run this installer with sudo/root.\033[0m"; exit 1; }
-
 show_splash
 
 echo -e "\033[93m--- INITIAL SETUP ---\033[0m"
@@ -49,21 +45,18 @@ else
   echo -e "\033[92m[2/5] Node.js is already installed.\033[0m"
 fi
 
-if ! id aloozbot >/dev/null 2>&1; then
-  useradd --system --create-home --home-dir /var/lib/aloozbot --shell /usr/sbin/nologin aloozbot
-fi
-install -d -o aloozbot -g aloozbot -m 700 "$APP_DIR" "$APP_DIR/data" "$APP_DIR/keys"
+mkdir -p "$APP_DIR" "$APP_DIR/data" "$APP_DIR/keys"
 
 echo -e "\033[93m[3/5] Extracting Bot Source Code...\033[0m"
 cat > "$APP_DIR/bot.js" <<'ALOOZ_BOT_SOURCE'
 //__ALOOZ_BOT_SOURCE_START__
-// ALOOZ VPS Deploy Bot
-require('dotenv').config();
 const fs = require('node:fs');
 const path = require('node:path');
 const https = require('node:https');
 const { Client, Events, GatewayIntentBits, EmbedBuilder, REST, Routes, SlashCommandBuilder } = require('discord.js');
 const { Client: SSHClient } = require('ssh2');
+
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const CFG = {
   token: process.env.DISCORD_TOKEN,
@@ -77,8 +70,7 @@ const CFG = {
 };
 
 if (!CFG.token || !CFG.ownerId) {
-  console.error('\n❌ Missing DISCORD_TOKEN or OWNER_ID in .env');
-  process.exit(1);
+  console.error('❌ Missing DISCORD_TOKEN or OWNER_ID in .env'); process.exit(1);
 }
 
 fs.mkdirSync(path.dirname(CFG.dbFile), { recursive: true, mode: 0o700 });
@@ -180,55 +172,55 @@ async function startSSHX(server) {
 }
 
 const OPS = {
-  'vps-status': { desc:'Overall VPS health summary', cmd:"printf 'HOST='; hostname; printf '\\nUPTIME='; uptime -p 2>/dev/null || uptime; printf '\\nLOAD='; cat /proc/loadavg; printf '\\nMEM='; free -h 2>/dev/null | awk '/Mem:/ {print $3 \"/\" $2}'; printf '\\nDISK='; df -h / | awk 'NR==2 {print $5 \" used\"}'" },
-  'vps-os': { desc:'Show Linux distribution', cmd:"cat /etc/os-release 2>/dev/null || uname -a" },
-  'vps-uptime': { desc:'Show VPS uptime', cmd:'uptime -p 2>/dev/null || uptime' },
-  'vps-cpu': { desc:'Show CPU usage', cmd:"top -bn1 2>/dev/null | head -n 5 || cat /proc/loadavg" },
-  'vps-ram': { desc:'Show RAM usage', cmd:'free -h 2>/dev/null || cat /proc/meminfo | head -n 12' },
-  'vps-disk': { desc:'Show disk usage', cmd:'df -hT' },
-  'vps-load': { desc:'Show load averages', cmd:'cat /proc/loadavg' },
-  'vps-network': { desc:'Show network interfaces', cmd:'ip -brief address 2>/dev/null || ifconfig 2>/dev/null || hostname -I' },
-  'vps-ip': { desc:'Show public IP', cmd:'curl -4 -fsS --max-time 8 https://api.ipify.org || hostname -I' },
-  'vps-hostname': { desc:'Show hostname', cmd:'hostname -f 2>/dev/null || hostname' },
-  'vps-kernel': { desc:'Show kernel version', cmd:'uname -r' },
-  'vps-arch': { desc:'Show architecture', cmd:'uname -m' },
-  'vps-processes': { desc:'List top processes', cmd:'ps aux --sort=-%cpu | head -n 16' },
-  'vps-top': { desc:'Show live snapshot', cmd:'top -bn1 2>/dev/null | head -n 18 || ps aux | head -n 18' },
-  'vps-services': { desc:'List running services', cmd:'systemctl list-units --type=service --state=running --no-pager 2>&1 | head -n 35 || service --status-all 2>&1 | head -n 35' },
-  'vps-failed-services': { desc:'List failed services', cmd:'systemctl --failed --no-pager 2>&1 | head -n 30 || echo "systemd not available"' },
-  'vps-users': { desc:'List logged-in users', cmd:'who' },
-  'vps-who': { desc:'Show login sessions', cmd:'w' },
-  'vps-time': { desc:'Show timezone', cmd:'timedatectl 2>&1 | head -n 18 || date' },
-  'vps-date': { desc:'Show date/time', cmd:'date -Is' },
-  'vps-dns': { desc:'Show DNS resolvers', cmd:'cat /etc/resolv.conf' },
-  'vps-ports': { desc:'Show listening ports', cmd:'ss -tulpen 2>/dev/null | head -n 35 || netstat -tulpen 2>/dev/null | head -n 35' },
-  'vps-firewall': { desc:'Show firewall status', cmd:'(ufw status verbose 2>/dev/null || true); (iptables -S 2>/dev/null | head -n 20 || true)' },
-  'vps-inodes': { desc:'Show inode usage', cmd:'df -ih' },
-  'vps-swap': { desc:'Show swap usage', cmd:'free -h; echo; swapon --show 2>/dev/null || true' },
-  'vps-mounts': { desc:'Show mounted filesystems', cmd:'findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -n 35 || mount | head -n 35' },
-  'vps-virt': { desc:'Detect virtualization', cmd:'systemd-detect-virt 2>/dev/null || echo unknown; lscpu 2>/dev/null | grep -E "Architecture|Model name" | head -n 5' },
-  'vps-java': { desc:'Check Java version', cmd:'java -version 2>&1 || echo Java-not-installed' },
-  'vps-node': { desc:'Check Node.js version', cmd:'(node -v 2>/dev/null || echo Node.js-not-installed); (npm -v 2>/dev/null || true)' },
-  'vps-python': { desc:'Check Python versions', cmd:'(python3 --version 2>&1 || true); (python --version 2>&1 || true)' },
-  'vps-git': { desc:'Check Git version', cmd:'git --version 2>/dev/null || echo Git-not-installed' },
-  'vps-nginx-status': { desc:'Check Nginx status', cmd:'systemctl is-active nginx 2>&1 || service nginx status 2>&1' },
-  'vps-apache-status': { desc:'Check Apache status', cmd:'systemctl is-active apache2 2>&1 || service apache2 status 2>&1' },
-  'vps-mysql-status': { desc:'Check MySQL status', cmd:'systemctl is-active mysql 2>&1 || service mysql status 2>&1' },
-  'vps-postgres-status': { desc:'Check PostgreSQL status', cmd:'systemctl is-active postgresql 2>&1 || service postgresql status 2>&1' },
-  'vps-redis-status': { desc:'Check Redis status', cmd:'systemctl is-active redis-server 2>&1 || service redis-server status 2>&1' },
-  'vps-disk-usage': { desc:'Show largest dirs', cmd:'du -xhd1 / 2>/dev/null | sort -h | tail -n 12' },
-  'vps-memory-detail': { desc:'Show memory stats', cmd:'cat /proc/meminfo | head -n 22' },
-  'vps-cpu-info': { desc:'Show CPU details', cmd:'lscpu 2>/dev/null | head -n 22 || cat /proc/cpuinfo | head -n 30' },
-  'vps-service-status': { desc:'Check service status', service:true, cmd:'status' },
-  'vps-service-start': { desc:'Start service (staff)', service:true, staff:true, cmd:'start' },
-  'vps-service-stop': { desc:'Stop service (staff)', service:true, staff:true, cmd:'stop' },
-  'vps-service-restart': { desc:'Restart service (staff)', service:true, staff:true, cmd:'restart' },
-  'vps-log': { desc:'Read service logs', service:true, cmd:'logs' },
-  'vps-update': { desc:'Refresh apt lists (staff)', staff:true, cmd:'apt-get update' },
-  'vps-upgrade': { desc:'Upgrade packages (staff)', staff:true, cmd:'apt-get upgrade -y' },
-  'vps-clean': { desc:'Clean apt cache (staff)', staff:true, cmd:'apt-get autoremove -y && apt-get clean' },
-  'vps-reboot': { desc:'Reboot VPS (owner/admin)', staff:true, reboot:true, cmd:'reboot' },
-  'vps-ping': { desc:'Ping a host', ping:true, cmd:'ping' },
+  'vps-status': { desc:'Health summary', cmd:"hostname; uptime -p 2>/dev/null || uptime; free -h | awk '/Mem:/ {print $3 \"/\" $2}'; df -h / | awk 'NR==2 {print $5 \" used\"}'" },
+  'vps-os': { desc:'Distribution', cmd:"cat /etc/os-release 2>/dev/null || uname -a" },
+  'vps-uptime': { desc:'Uptime', cmd:'uptime -p 2>/dev/null || uptime' },
+  'vps-cpu': { desc:'CPU usage', cmd:"top -bn1 2>/dev/null | head -n 5 || cat /proc/loadavg" },
+  'vps-ram': { desc:'RAM usage', cmd:'free -h 2>/dev/null || cat /proc/meminfo | head -n 12' },
+  'vps-disk': { desc:'Disk usage', cmd:'df -hT' },
+  'vps-load': { desc:'Load averages', cmd:'cat /proc/loadavg' },
+  'vps-network': { desc:'Interfaces', cmd:'ip -brief address 2>/dev/null || ifconfig 2>/dev/null || hostname -I' },
+  'vps-ip': { desc:'Public IP', cmd:'curl -4 -fsS --max-time 8 https://api.ipify.org || hostname -I' },
+  'vps-hostname': { desc:'Hostname', cmd:'hostname -f 2>/dev/null || hostname' },
+  'vps-kernel': { desc:'Kernel', cmd:'uname -r' },
+  'vps-arch': { desc:'Architecture', cmd:'uname -m' },
+  'vps-processes': { desc:'Top processes', cmd:'ps aux --sort=-%cpu | head -n 16' },
+  'vps-top': { desc:'Live snapshot', cmd:'top -bn1 2>/dev/null | head -n 18' },
+  'vps-services': { desc:'Running services', cmd:'systemctl list-units --type=service --state=running --no-pager 2>&1 | head -n 35 || service --status-all 2>&1 | head -n 35' },
+  'vps-failed-services': { desc:'Failed services', cmd:'systemctl --failed --no-pager 2>&1 | head -n 30 || echo "systemd not available"' },
+  'vps-users': { desc:'Logged-in users', cmd:'who' },
+  'vps-who': { desc:'Login sessions', cmd:'w' },
+  'vps-time': { desc:'Timezone', cmd:'timedatectl 2>&1 | head -n 18 || date' },
+  'vps-date': { desc:'Date/Time', cmd:'date -Is' },
+  'vps-dns': { desc:'DNS resolvers', cmd:'cat /etc/resolv.conf' },
+  'vps-ports': { desc:'Listening ports', cmd:'ss -tulpen 2>/dev/null | head -n 35 || netstat -tulpen 2>/dev/null | head -n 35' },
+  'vps-firewall': { desc:'Firewall status', cmd:'(ufw status verbose 2>/dev/null || true); (iptables -S 2>/dev/null | head -n 20 || true)' },
+  'vps-inodes': { desc:'Inode usage', cmd:'df -ih' },
+  'vps-swap': { desc:'Swap usage', cmd:'free -h; swapon --show 2>/dev/null || true' },
+  'vps-mounts': { desc:'Mounted filesystems', cmd:'findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -n 35 || mount | head -n 35' },
+  'vps-virt': { desc:'Virtualization', cmd:'systemd-detect-virt 2>/dev/null || echo unknown' },
+  'vps-java': { desc:'Java version', cmd:'java -version 2>&1 || echo Java-not-installed' },
+  'vps-node': { desc:'Node.js version', cmd:'node -v 2>/dev/null || echo Node-not-installed' },
+  'vps-python': { desc:'Python version', cmd:'python3 --version 2>&1 || true' },
+  'vps-git': { desc:'Git version', cmd:'git --version 2>/dev/null || echo Git-not-installed' },
+  'vps-nginx-status': { desc:'Nginx status', cmd:'systemctl is-active nginx 2>&1 || service nginx status 2>&1' },
+  'vps-apache-status': { desc:'Apache status', cmd:'systemctl is-active apache2 2>&1 || service apache2 status 2>&1' },
+  'vps-mysql-status': { desc:'MySQL status', cmd:'systemctl is-active mysql 2>&1 || service mysql status 2>&1' },
+  'vps-postgres-status': { desc:'PostgreSQL status', cmd:'systemctl is-active postgresql 2>&1 || service postgresql status 2>&1' },
+  'vps-redis-status': { desc:'Redis status', cmd:'systemctl is-active redis-server 2>&1 || service redis-server status 2>&1' },
+  'vps-disk-usage': { desc:'Largest dirs', cmd:'du -xhd1 / 2>/dev/null | sort -h | tail -n 12' },
+  'vps-memory-detail': { desc:'Memory stats', cmd:'cat /proc/meminfo | head -n 22' },
+  'vps-cpu-info': { desc:'CPU details', cmd:'lscpu 2>/dev/null | head -n 22' },
+  'vps-service-status': { desc:'Service status', service:true, cmd:'status' },
+  'vps-service-start': { desc:'Start service', service:true, staff:true, cmd:'start' },
+  'vps-service-stop': { desc:'Stop service', service:true, staff:true, cmd:'stop' },
+  'vps-service-restart': { desc:'Restart service', service:true, staff:true, cmd:'restart' },
+  'vps-log': { desc:'Service logs', service:true, cmd:'logs' },
+  'vps-update': { desc:'Apt update', staff:true, cmd:'apt-get update' },
+  'vps-upgrade': { desc:'Apt upgrade', staff:true, cmd:'apt-get upgrade -y' },
+  'vps-clean': { desc:'Apt clean', staff:true, cmd:'apt-get autoremove -y && apt-get clean' },
+  'vps-reboot': { desc:'Reboot VPS', staff:true, reboot:true, cmd:'reboot' },
+  'vps-ping': { desc:'Ping host', ping:true, cmd:'ping' },
   'vps-traceroute': { desc:'Trace route', ping:true, cmd:'trace' }
 };
 
@@ -268,24 +260,26 @@ const commandDefs = [
 
 async function getClientId(token) {
   return new Promise((resolve, reject) => {
-    const req = https.get('https://discord.com/api/v10/users/@me', { headers: { Authorization: `Bot ${token}` } }, res => {
+    https.get('https://discord.com/api/v10/users/@me', { headers: { Authorization: `Bot ${token}` } }, res => {
       let data = ''; res.on('data', d => data += d);
       res.on('end', () => { try { const j = JSON.parse(data); j.id ? resolve(j.id) : reject(new Error('Invalid Token')); } catch (e) { reject(e); } });
-    });
-    req.on('error', reject);
+    }).on('error', reject);
   });
-}
-
-async function registerCommands(token, clientId) {
-  const rest = new REST({ version: '10' }).setToken(token);
-  await rest.put(Routes.applicationCommands(clientId), { body: commandDefs });
-  console.log('Slash commands registered.');
 }
 
 const bot = new Client({ intents: [GatewayIntentBits.Guilds] });
 const sessions = new Map();
 
-bot.once(Events.ClientReady, c => console.log(`ALOOZ Bot online: ${c.user.tag}`));
+bot.once(Events.ClientReady, async c => {
+  console.log(`ALOOZ Bot online: ${c.user.tag}`);
+  try {
+    const clientId = await getClientId(CFG.token);
+    const rest = new REST({ version: '10' }).setToken(CFG.token);
+    await rest.put(Routes.applicationCommands(clientId), { body: commandDefs });
+    console.log('Slash commands registered.');
+  } catch (err) { console.error('Command registration failed:', err.message); }
+});
+
 bot.on(Events.InteractionCreate, async i => {
   if (!i.isChatInputCommand()) return;
   const uid = i.user.id, name = i.commandName;
@@ -377,21 +371,13 @@ bot.on(Events.InteractionCreate, async i => {
   }
 });
 
-(async () => {
-  try {
-    const clientId = await getClientId(CFG.token);
-    await registerCommands(CFG.token, clientId);
-    await bot.login(CFG.token);
-  } catch (err) { console.error('Startup failed:', err); process.exit(1); }
-})();
-
 process.on('SIGINT', () => process.exit(0));
 process.on('SIGTERM', () => process.exit(0));
 
+bot.login(CFG.token).catch(err => { console.error('Login failed:', err.message); process.exit(1); });
 //__ALOOZ_BOT_SOURCE_END__
 ALOOZ_BOT_SOURCE
 
-chown aloozbot:aloozbot "$APP_DIR/bot.js"; chmod 640 "$APP_DIR/bot.js"
 node --check "$APP_DIR/bot.js" || { echo -e "\033[91m❌ Syntax error!\033[0m"; exit 1; }
 
 echo -e "\033[93m[4/5] Configuring Environment & Dependencies...\033[0m"
@@ -404,22 +390,20 @@ SSH_COMMAND_TIMEOUT_MS=30000
 SSHX_INSTALL_TIMEOUT_MS=120000
 MAX_SSHX_SESSIONS_PER_USER=2
 EOF
-chmod 600 "$APP_DIR/.env"; chown aloozbot:aloozbot "$APP_DIR/.env"
+chmod 600 "$APP_DIR/.env"
 
 cat > "$APP_DIR/package.json" <<'EOF'
 {"name":"alooz-vps-deploy-bot","version":"1.0.0","private":true,"main":"bot.js","engines":{"node":">=20"},"dependencies":{"discord.js":"^14.27.0","dotenv":"^16.4.7","ssh2":"^1.16.0"}}
 EOF
-chown aloozbot:aloozbot "$APP_DIR/package.json"
 cd "$APP_DIR"
-runuser -u aloozbot -- npm install --omit=dev >/dev/null 2>&1 || { echo -e "\033[91m❌ NPM Install failed!\033[0m"; exit 1; }
+npm install --omit=dev >/dev/null 2>&1 || { echo -e "\033[91m❌ NPM Install failed!\033[0m"; exit 1; }
 
 echo -e "\033[93m[5/5] Setting up Service & Panel (Non-Systemd)...\033[0m"
 
-# Create Start/Stop Scripts
 cat > /usr/local/bin/alooz-start <<'START'
 #!/bin/bash
 cd /opt/alooz-vps-deploy-bot
-nohup runuser -u aloozbot -- /usr/bin/node bot.js > bot.log 2>&1 &
+nohup node bot.js > bot.log 2>&1 &
 echo $! > /opt/alooz-vps-deploy-bot/bot.pid
 echo "Bot started (PID: $(cat /opt/alooz-vps-deploy-bot/bot.pid))"
 START
@@ -432,16 +416,16 @@ if [ -f /opt/alooz-vps-deploy-bot/bot.pid ]; then
   rm -f /opt/alooz-vps-deploy-bot/bot.pid
   echo "Bot stopped."
 else
-  echo "Bot not running (no PID file)."
+  echo "Bot not running."
+  pkill -f 'alooz-vps-deploy-bot/bot.js' 2>/dev/null || true
 fi
 STOP
 chmod +x /usr/local/bin/alooz-stop
 
-# Add Cronjob for auto-restart (check every 5 mins)
 (crontab -l 2>/dev/null || true; echo "*/5 * * * * pgrep -f 'alooz-vps-deploy-bot/bot.js' >/dev/null || /usr/local/bin/alooz-start") | crontab -
+
 service cron restart >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
 
-# Management Panel
 cat > /usr/local/bin/alooz-panel <<'PANEL'
 #!/usr/bin/env bash
 APP_DIR="/opt/alooz-vps-deploy-bot"
@@ -487,7 +471,7 @@ for k,v in vals.items():
     if k not in seen: out.append(k+'='+v)
 open(p,'w',encoding='utf-8').write('\n'.join(out)+'\n')
 PYENV
-      chmod 600 "$ENV_FILE"; chown aloozbot:aloozbot "$ENV_FILE"
+      chmod 600 "$ENV_FILE"
       /usr/local/bin/alooz-stop >/dev/null 2>&1; /usr/local/bin/alooz-start
       echo -e "\033[92m✅ Credentials updated; bot restarted.\033[0m"
       pause
@@ -519,8 +503,8 @@ PYENV
       rm -f "$tmp"
       if [[ ! -s "$newbot" ]]; then rm -f "$newbot"; echo 'Could not extract bot source.'; pause; continue; fi
       node --check "$newbot"
-      chown aloozbot:aloozbot "$newbot"; chmod 640 "$newbot"; mv "$newbot" "$APP_DIR/bot.js"
-      cd "$APP_DIR"; runuser -u aloozbot -- npm install --omit=dev >/dev/null 2>&1
+      mv "$newbot" "$APP_DIR/bot.js"
+      cd "$APP_DIR"; npm install --omit=dev >/dev/null 2>&1
       /usr/local/bin/alooz-stop >/dev/null 2>&1; /usr/local/bin/alooz-start
       echo -e "\033[92m✅ Bot updated.\033[0m"
       pause
@@ -550,8 +534,7 @@ PANEL
 sed -i "s|__INSTALLER_URL__|$GITHUB_INSTALLER_URL|g" /usr/local/bin/alooz-panel
 chmod 755 /usr/local/bin/alooz-panel
 
-# Start the bot for the first time
-/usr/local/bin/alooz-start
+/usr/local/bin/alooz-start >/dev/null 2>&1
 
 echo -e "\n\033[92m✓ ALOOZ HOSTING INSTALLED SUCCESSFULLY!\033[0m"
 echo -e "Launching Management Panel in 2 seconds..."
