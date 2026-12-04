@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # ==========================================
-# ALOOZ HOSTING - ONE CLICK INSTALLER & PANEL
+# ALOOZ HOSTING - ONE CLICK INSTALLER
 # ==========================================
 GITHUB_INSTALLER_URL="https://raw.githubusercontent.com/skphdplayz/non-kvm-vps-deploy-bot/main/install.sh"
 APP_DIR="/opt/alooz-vps-deploy-bot"
@@ -30,11 +30,18 @@ show_splash
 
 echo -e "\033[93m--- INITIAL SETUP ---\033[0m"
 echo "Please provide the initial Discord credentials to setup the bot."
-read -rsp 'Discord Bot Token: ' BOT_TOKEN; echo ""
-read -rp 'Owner Discord User ID: ' OWNER_ID
 
-[[ -n "$BOT_TOKEN" && -n "$OWNER_ID" ]] || { echo -e "\033[91m❌ Token and Owner ID are required.\033[0m"; exit 1; }
-[[ "$OWNER_ID" =~ ^[0-9]{17,20}$ ]] || { echo -e "\033[91m❌ Owner ID must be 17-20 digits.\033[0m"; exit 1; }
+while true; do
+  read -rsp 'Discord Bot Token: ' BOT_TOKEN; echo ""
+  if [[ -n "$BOT_TOKEN" ]]; then break; fi
+  echo -e "\033[91m❌ Token cannot be empty. Try again.\033[0m"
+done
+
+while true; do
+  read -rp 'Owner Discord User ID: ' OWNER_ID
+  if [[ "$OWNER_ID" =~ ^[0-9]{17,20}$ ]]; then break; fi
+  echo -e "\033[91m❌ Invalid Owner ID. It must be 17-20 digits. Try again.\033[0m"
+done
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -271,7 +278,6 @@ const commandDefs = [
     .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true))
 ].concat(opDefs).map(c => c.toJSON());
 
-// Auto Fetch Client ID
 async function getClientId(token) {
   return new Promise((resolve, reject) => {
     const req = https.get('https://discord.com/api/v10/users/@me', {
