@@ -35,6 +35,7 @@ VPS_DIR = DATA / "vps"
 CACHE_DIR = DATA / "cache"
 BACKUP_DIR = DATA / "backups"
 STATUS_FILE = DATA / "status.json"
+ENGINE_FILE = DATA / "engine.json"
 UID_BASE = 20000
 PREFIX = "!"
 BRAND = "ALOOZ HOSTING"
@@ -95,6 +96,12 @@ def init_storage():
         os.chmod(d, mode)
     DB.clear()
     DB.update(load_db())
+    try:
+        saved = json.loads(ENGINE_FILE.read_text())
+        if os.path.exists(saved["bin"]):
+            ENGINE.update(saved)
+    except (OSError, KeyError, ValueError):
+        pass
 
 
 def lock(vid):
@@ -120,8 +127,73 @@ def sock(v):
     return str(vdir(v) / "run" / "tmate.sock")
 
 
+ENGINE = {}  # the PRoot program and mode that work on this host: {"bin": ..., "env": {...}}
+
+
 def proot_bin():
-    return shutil.which("proot") or "/usr/local/bin/proot"
+    return ENGINE.get("bin") or shutil.which("proot") or "/usr/local/bin/proot"
+
+
+def static_proot():
+    """Newest official static build; the distro package is often too old."""
+    if platform.machine() not in ("x86_64", "amd64"):
+        return None
+    folder = DATA / "bin"
+    dest = folder / "proot"
+    if not dest.exists():
+        try:
+            data = fetch_url("https://proot.gitlab.io/proot/bin/proot")
+        except OSError as e:
+            print(f"Static PRoot download failed: {e}", flush=True)
+            return None
+        if not data.startswith(b"\x7fELF"):
+            return None
+        folder.mkdir(exist_ok=True)
+        os.chmod(folder, 0o755)
+        part = folder / "proot.part"
+        part.write_bytes(data)
+        os.chmod(part, 0o755)
+        os.replace(part, dest)
+    return str(dest)
+
+
+def proot_candidates():
+    found = [static_proot(), shutil.which("proot"), "/usr/local/bin/proot"]
+    return list(dict.fromkeys(p for p in found if p and os.path.exists(p)))
+
+
+def host_report():
+    status = Path("/proc/self/status").read_text()
+    seccomp = re.search(r"^Seccomp:\s*(\d)", status, re.M)
+    virt = ""
+    if shutil.which("systemd-detect-virt"):
+        virt = subprocess.run(["systemd-detect-virt"], capture_output=True, text=True).stdout.strip()
+    return (f"kernel={platform.release()} arch={platform.machine()} "
+            f"seccomp={seccomp.group(1) if seccomp else '?'} virt={virt or 'unknown'}")
+
+
+async def setup_guest(v):
+    """Set up a new VPS, trying every PRoot build and mode until one works on this host."""
+    script = GUEST_SETUP + "\nls /etc >/dev/null && echo ALOOZ-OK\n"
+    combos = [(b, env) for b in await asyncio.to_thread(proot_candidates)
+              for env in ({}, {"PROOT_NO_SECCOMP": "1"})]
+    saved = (ENGINE.get("bin"), ENGINE.get("env"))
+    if saved in combos:
+        combos.remove(saved)
+        combos.insert(0, saved)
+    attempts = []
+    for binary, env in combos:
+        ENGINE.update(bin=binary, env=env)
+        code, out = await guest(v, ["/bin/sh", "-c", script, "_", v["name"]], timeout=120)
+        text = out.decode(errors="replace")
+        if code == 0 and "ALOOZ-OK" in text and "signal 31" not in text:
+            ENGINE_FILE.write_text(json.dumps(ENGINE))
+            return
+        mode = "no-seccomp" if env else "seccomp"
+        attempts.append(f"{binary} [{mode}] exit {code}: {' '.join(text.split())[-160:]}")
+    ENGINE.clear()
+    raise AloozError("PRoot does not work on this host.\n" + "\n".join(attempts or ["No PRoot program found."])
+                     + "\n" + host_report())
 
 
 @functools.lru_cache(maxsize=None)
@@ -147,7 +219,7 @@ def limits_prefix(v):
 
 def host_env(v):
     run = str(vdir(v) / "run")
-    return {**HOST_ENV, "HOME": run, "TMPDIR": run, "PROOT_TMP_DIR": run, "PROOT_NO_SECCOMP": "1"}
+    return {**HOST_ENV, "HOME": run, "TMPDIR": run, "PROOT_TMP_DIR": run, **ENGINE.get("env", {})}
 
 
 def proot_argv(v, argv):
@@ -365,10 +437,7 @@ async def build_vps(v):
                                       "--exclude=dev/*", "--exclude=./dev/*"], stdin=f, timeout=600)
     if code:
         raise AloozError(f"Image extract failed: {out.decode(errors='replace')[-400:]}")
-    code, out = await guest(v, ["/bin/sh", "-c", GUEST_SETUP, "_", v["name"]], timeout=120)
-    if code:
-        raise AloozError("PRoot could not run on this host: "
-                         + out.decode(errors="replace")[-400:])
+    await setup_guest(v)
 
 
 def write_tmate_conf(v):
