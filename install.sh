@@ -1,542 +1,188 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# ==========================================
-# ALOOZ HOSTING - ONE CLICK INSTALLER
-# ==========================================
-GITHUB_INSTALLER_URL="https://raw.githubusercontent.com/skphdplayz/non-kvm-vps-deploy-bot/main/install.sh"
-APP_DIR="/opt/alooz-vps-deploy-bot"
+APP_DIR="/opt/alooz-vps-bot"
+SERVICE="alooz-vps-bot"
+NODE_MAJOR=20
 
-show_splash() {
-  clear 2>/dev/null || true
-  local text="ALOOZ HOSTING"
-  printf '\033[96m\n\n'
-  for ((i=0; i<${#text}; i++)); do
-    printf "%s" "${text:$i:1}"; sleep 0.05
-  done
-  printf '\033[0m\n'
-  printf '\033[92m     VPS DEPLOYMENT SYSTEM\033[0m\n\n'
-  sleep 0.5
-}
+clear 2>/dev/null || true
+printf '\n'
+printf '  ╔══════════════════════════════════════════════╗\n'
+printf '  ║              ALOOZ HOSTING                  ║\n'
+printf '  ║          VPS DEPLOYMENT SYSTEM              ║\n'
+printf '  ╚══════════════════════════════════════════════╝\n\n'
 
-[[ $EUID -eq 0 ]] || { echo -e "\033[91m❌ Error: Run this installer with sudo/root.\033[0m"; exit 1; }
-show_splash
-
-echo -e "\033[93m--- INITIAL SETUP ---\033[0m"
-while true; do
-  read -rsp 'Discord Bot Token: ' BOT_TOKEN; echo ""
-  [[ -n "$BOT_TOKEN" ]] && break || echo -e "\033[91m❌ Token cannot be empty.\033[0m"
-done
-while true; do
-  read -rp 'Owner Discord User ID: ' OWNER_ID
-  [[ "$OWNER_ID" =~ ^[0-9]{17,20}$ ]] && break || echo -e "\033[91m❌ Invalid Owner ID (17-20 digits).\033[0m"
-done
-
-export DEBIAN_FRONTEND=noninteractive
-echo -e "\n\033[93m[1/5] Updating system...\033[0m"
-apt-get update -y >/dev/null 2>&1 || true
-apt-get install -y curl ca-certificates python3 cron >/dev/null 2>&1 || true
-
-if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.node.split(".")[0])')" -lt 20 ]]; then
-  echo -e "\033[93m[2/5] Installing Node.js 22...\033[0m"
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null 2>&1
-  apt-get install -y nodejs >/dev/null 2>&1
-else
-  echo -e "\033[92m[2/5] Node.js is already installed.\033[0m"
+if [[ $EUID -ne 0 ]]; then
+  echo "Please run as root: sudo bash install.sh"
+  exit 1
 fi
 
-mkdir -p "$APP_DIR" "$APP_DIR/data" "$APP_DIR/keys"
+if [[ ! -r /etc/os-release ]]; then
+  echo "Unsupported operating system: /etc/os-release not found."
+  exit 1
+fi
+. /etc/os-release
+if [[ "${ID:-}" != "ubuntu" && "${ID:-}" != "debian" && " ${ID_LIKE:-} " != *"debian"* ]]; then
+  echo "This installer supports Debian and Ubuntu only."
+  exit 1
+fi
 
-echo -e "\033[93m[3/5] Extracting Bot Source Code...\033[0m"
-cat > "$APP_DIR/bot.js" <<'ALOOZ_BOT_SOURCE'
-//__ALOOZ_BOT_SOURCE_START__
-const fs = require('node:fs');
-const path = require('node:path');
-const https = require('node:https');
-const { Client, Events, GatewayIntentBits, EmbedBuilder, REST, Routes, SlashCommandBuilder } = require('discord.js');
-const { Client: SSHClient } = require('ssh2');
-
-require('dotenv').config({ path: path.join(__dirname, '.env') });
-
-const CFG = {
-  token: process.env.DISCORD_TOKEN,
-  ownerId: process.env.OWNER_ID,
-  admins: new Set((process.env.ADMIN_IDS || '').split(',').map(x => x.trim()).filter(Boolean)),
-  dbFile: path.resolve(process.env.DATA_FILE || './data/database.json'),
-  sshTimeout: Number(process.env.SSH_READY_TIMEOUT_MS || 20000),
-  cmdTimeout: Number(process.env.SSH_COMMAND_TIMEOUT_MS || 30000),
-  sshxTimeout: Number(process.env.SSHX_INSTALL_TIMEOUT_MS || 120000),
-  maxSessions: Number(process.env.MAX_SSHX_SESSIONS_PER_USER || 2)
-};
-
-if (!CFG.token || !CFG.ownerId) {
-  console.error('❌ Missing DISCORD_TOKEN or OWNER_ID in .env'); process.exit(1);
+detect_virtualization() {
+  echo "Virtualization: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+  echo "Kernel: $(uname -r)"
+  echo "Docker marker: $([[ -e /.dockerenv ]] && echo yes || echo no)"
+  echo "LXC marker: $(grep -Eqi 'lxc' /proc/1/cgroup 2>/dev/null && echo yes || echo no)"
 }
+detect_virtualization
 
-fs.mkdirSync(path.dirname(CFG.dbFile), { recursive: true, mode: 0o700 });
-if (!fs.existsSync(CFG.dbFile)) fs.writeFileSync(CFG.dbFile, JSON.stringify({ servers: [], audit: [] }, null, 2), { mode: 0o600 });
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates gnupg build-essential python3
 
-function dbRead() {
-  const db = JSON.parse(fs.readFileSync(CFG.dbFile, 'utf8'));
-  if (!Array.isArray(db.servers)) db.servers = [];
-  if (!Array.isArray(db.audit)) db.audit = [];
-  return db;
-}
-function dbWrite(db) {
-  const tmp = CFG.dbFile + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CFG.dbFile);
-}
-function audit(actor, action, detail) {
-  const db = dbRead();
-  db.audit.push({ at: new Date().toISOString(), actor, action, detail: String(detail).slice(0, 250) });
-  db.audit = db.audit.slice(-1000);
-  dbWrite(db);
-}
-const isStaff = id => id === CFG.ownerId || CFG.admins.has(id);
-const getServer = id => dbRead().servers.find(s => s.id === id) || null;
-const canUse = (s, user) => isStaff(user) || s.users.includes(user);
-const validId = s => /^[a-zA-Z0-9_-]{2,32}$/.test(s);
-const validHost = s => /^[a-zA-Z0-9.-]{1,253}$/.test(s) && !s.includes('..');
+if ! command -v node >/dev/null 2>&1 || [[ "$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)" -lt "$NODE_MAJOR" ]]; then
+  install -d -m 0755 /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+  apt-get update
+  apt-get install -y nodejs
+fi
 
-function sshConnect(server) {
-  return new Promise((resolve, reject) => {
-    const conn = new SSHClient();
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; conn.end(); reject(new Error('SSH connection timed out')); }
-    }, CFG.sshTimeout);
-    conn.once('ready', () => {
-      if (settled) return;
-      settled = true; clearTimeout(timer); resolve(conn);
-    });
-    conn.once('error', err => {
-      if (!settled) { settled = true; clearTimeout(timer); reject(err); }
-    });
-    conn.connect({
-      host: server.host, port: server.port || 22, username: server.username,
-      privateKey: fs.readFileSync(server.keyPath),
-      readyTimeout: CFG.sshTimeout, keepaliveInterval: 10000, keepaliveCountMax: 2
-    });
-  });
-}
-async function sshExec(server, command, timeout = CFG.cmdTimeout) {
-  const conn = await sshConnect(server);
-  return new Promise((resolve, reject) => {
-    let stdout = '', stderr = '', finished = false;
-    const timer = setTimeout(() => {
-      if (!finished) { finished = true; conn.end(); reject(new Error('Remote command timed out')); }
-    }, timeout);
-    conn.exec(command, (err, stream) => {
-      if (err) { clearTimeout(timer); conn.end(); return reject(err); }
-      stream.on('data', d => stdout += d.toString());
-      stream.stderr.on('data', d => stderr += d.toString());
-      stream.on('close', code => {
-        if (finished) return;
-        finished = true; clearTimeout(timer); conn.end();
-        resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() });
-      });
-    });
-  });
-}
-async function startSSHX(server) {
-  const conn = await sshConnect(server);
-  return new Promise((resolve, reject) => {
-    let buffer = '', settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) { settled = true; conn.end(); reject(new Error('SSHX URL not received before timeout.')); }
-    }, CFG.sshxTimeout);
-    const command = "bash -lc 'curl -fsS https://sshx.io/get | sh -s run'";
-    conn.exec(command, (err, stream) => {
-      if (err) { clearTimeout(timer); conn.end(); return reject(err); }
-      const inspect = chunk => {
-        buffer += chunk.toString();
-        const url = buffer.match(/https:\/\/sshx\.io\/[^\s"'<>]+/i);
-        if (url && !settled) {
-          settled = true; clearTimeout(timer);
-          resolve({ conn, stream, url: url[0] });
-        }
-      };
-      stream.on('data', inspect);
-      stream.stderr.on('data', inspect);
-      stream.on('close', code => {
-        if (settled) return;
-        settled = true; clearTimeout(timer); conn.end();
-        reject(new Error(`SSHX exited without URL (exit ${code}). ${buffer.slice(-700)}`));
-      });
-      stream.on('error', e => {
-        if (!settled) { settled = true; clearTimeout(timer); conn.end(); reject(e); }
-      });
-    });
-  });
-}
-
-const OPS = {
-  'vps-status': { desc:'Health summary', cmd:"hostname; uptime -p 2>/dev/null || uptime; free -h | awk '/Mem:/ {print $3 \"/\" $2}'; df -h / | awk 'NR==2 {print $5 \" used\"}'" },
-  'vps-os': { desc:'Distribution', cmd:"cat /etc/os-release 2>/dev/null || uname -a" },
-  'vps-uptime': { desc:'Uptime', cmd:'uptime -p 2>/dev/null || uptime' },
-  'vps-cpu': { desc:'CPU usage', cmd:"top -bn1 2>/dev/null | head -n 5 || cat /proc/loadavg" },
-  'vps-ram': { desc:'RAM usage', cmd:'free -h 2>/dev/null || cat /proc/meminfo | head -n 12' },
-  'vps-disk': { desc:'Disk usage', cmd:'df -hT' },
-  'vps-load': { desc:'Load averages', cmd:'cat /proc/loadavg' },
-  'vps-network': { desc:'Interfaces', cmd:'ip -brief address 2>/dev/null || ifconfig 2>/dev/null || hostname -I' },
-  'vps-ip': { desc:'Public IP', cmd:'curl -4 -fsS --max-time 8 https://api.ipify.org || hostname -I' },
-  'vps-hostname': { desc:'Hostname', cmd:'hostname -f 2>/dev/null || hostname' },
-  'vps-kernel': { desc:'Kernel', cmd:'uname -r' },
-  'vps-arch': { desc:'Architecture', cmd:'uname -m' },
-  'vps-processes': { desc:'Top processes', cmd:'ps aux --sort=-%cpu | head -n 16' },
-  'vps-top': { desc:'Live snapshot', cmd:'top -bn1 2>/dev/null | head -n 18' },
-  'vps-services': { desc:'Running services', cmd:'systemctl list-units --type=service --state=running --no-pager 2>&1 | head -n 35 || service --status-all 2>&1 | head -n 35' },
-  'vps-failed-services': { desc:'Failed services', cmd:'systemctl --failed --no-pager 2>&1 | head -n 30 || echo "systemd not available"' },
-  'vps-users': { desc:'Logged-in users', cmd:'who' },
-  'vps-who': { desc:'Login sessions', cmd:'w' },
-  'vps-time': { desc:'Timezone', cmd:'timedatectl 2>&1 | head -n 18 || date' },
-  'vps-date': { desc:'Date/Time', cmd:'date -Is' },
-  'vps-dns': { desc:'DNS resolvers', cmd:'cat /etc/resolv.conf' },
-  'vps-ports': { desc:'Listening ports', cmd:'ss -tulpen 2>/dev/null | head -n 35 || netstat -tulpen 2>/dev/null | head -n 35' },
-  'vps-firewall': { desc:'Firewall status', cmd:'(ufw status verbose 2>/dev/null || true); (iptables -S 2>/dev/null | head -n 20 || true)' },
-  'vps-inodes': { desc:'Inode usage', cmd:'df -ih' },
-  'vps-swap': { desc:'Swap usage', cmd:'free -h; swapon --show 2>/dev/null || true' },
-  'vps-mounts': { desc:'Mounted filesystems', cmd:'findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -n 35 || mount | head -n 35' },
-  'vps-virt': { desc:'Virtualization', cmd:'systemd-detect-virt 2>/dev/null || echo unknown' },
-  'vps-java': { desc:'Java version', cmd:'java -version 2>&1 || echo Java-not-installed' },
-  'vps-node': { desc:'Node.js version', cmd:'node -v 2>/dev/null || echo Node-not-installed' },
-  'vps-python': { desc:'Python version', cmd:'python3 --version 2>&1 || true' },
-  'vps-git': { desc:'Git version', cmd:'git --version 2>/dev/null || echo Git-not-installed' },
-  'vps-nginx-status': { desc:'Nginx status', cmd:'systemctl is-active nginx 2>&1 || service nginx status 2>&1' },
-  'vps-apache-status': { desc:'Apache status', cmd:'systemctl is-active apache2 2>&1 || service apache2 status 2>&1' },
-  'vps-mysql-status': { desc:'MySQL status', cmd:'systemctl is-active mysql 2>&1 || service mysql status 2>&1' },
-  'vps-postgres-status': { desc:'PostgreSQL status', cmd:'systemctl is-active postgresql 2>&1 || service postgresql status 2>&1' },
-  'vps-redis-status': { desc:'Redis status', cmd:'systemctl is-active redis-server 2>&1 || service redis-server status 2>&1' },
-  'vps-disk-usage': { desc:'Largest dirs', cmd:'du -xhd1 / 2>/dev/null | sort -h | tail -n 12' },
-  'vps-memory-detail': { desc:'Memory stats', cmd:'cat /proc/meminfo | head -n 22' },
-  'vps-cpu-info': { desc:'CPU details', cmd:'lscpu 2>/dev/null | head -n 22' },
-  'vps-service-status': { desc:'Service status', service:true, cmd:'status' },
-  'vps-service-start': { desc:'Start service', service:true, staff:true, cmd:'start' },
-  'vps-service-stop': { desc:'Stop service', service:true, staff:true, cmd:'stop' },
-  'vps-service-restart': { desc:'Restart service', service:true, staff:true, cmd:'restart' },
-  'vps-log': { desc:'Service logs', service:true, cmd:'logs' },
-  'vps-update': { desc:'Apt update', staff:true, cmd:'apt-get update' },
-  'vps-upgrade': { desc:'Apt upgrade', staff:true, cmd:'apt-get upgrade -y' },
-  'vps-clean': { desc:'Apt clean', staff:true, cmd:'apt-get autoremove -y && apt-get clean' },
-  'vps-reboot': { desc:'Reboot VPS', staff:true, reboot:true, cmd:'reboot' },
-  'vps-ping': { desc:'Ping host', ping:true, cmd:'ping' },
-  'vps-traceroute': { desc:'Trace route', ping:true, cmd:'trace' }
-};
-
-const opDefs = Object.entries(OPS).map(([name, op]) => {
-  const b = new SlashCommandBuilder().setName(name).setDescription(op.desc)
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true));
-  if (op.service) b.addStringOption(o => o.setName('service').setDescription('Service name').setRequired(true));
-  if (op.ping) b.addStringOption(o => o.setName('host').setDescription('Hostname or IP').setRequired(true));
-  if (op.reboot) b.addStringOption(o => o.setName('confirm').setDescription('Type REBOOT').setRequired(true));
-  return b;
-});
-
-const commandDefs = [
-  new SlashCommandBuilder().setName('ping').setDescription('Check latency'),
-  new SlashCommandBuilder().setName('help').setDescription('Show commands'),
-  new SlashCommandBuilder().setName('vps-add').setDescription('Register VPS')
-    .addStringOption(o => o.setName('id').setDescription('Unique ID').setRequired(true))
-    .addStringOption(o => o.setName('host').setDescription('Hostname/IP').setRequired(true))
-    .addIntegerOption(o => o.setName('port').setDescription('SSH port (22)').setMinValue(1).setMaxValue(65535))
-    .addStringOption(o => o.setName('username').setDescription('SSH user').setRequired(true))
-    .addStringOption(o => o.setName('key-path').setDescription('Private key path').setRequired(true))
-    .addStringOption(o => o.setName('label').setDescription('Label').setRequired(true)),
-  new SlashCommandBuilder().setName('vps-list').setDescription('List your VPS'),
-  new SlashCommandBuilder().setName('vps-info').setDescription('VPS system info')
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true)),
-  new SlashCommandBuilder().setName('vps-assign').setDescription('Assign VPS')
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true))
-    .addUserOption(o => o.setName('user').setDescription('User').setRequired(true)),
-  new SlashCommandBuilder().setName('vps-unassign').setDescription('Revoke access')
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true))
-    .addUserOption(o => o.setName('user').setDescription('User').setRequired(true)),
-  new SlashCommandBuilder().setName('vps-remove').setDescription('Remove record')
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true)),
-  new SlashCommandBuilder().setName('sshx').setDescription('Create SSHX terminal')
-    .addStringOption(o => o.setName('id').setDescription('VPS ID').setRequired(true))
-].concat(opDefs).map(c => c.toJSON());
-
-async function getClientId(token) {
-  return new Promise((resolve, reject) => {
-    https.get('https://discord.com/api/v10/users/@me', { headers: { Authorization: `Bot ${token}` } }, res => {
-      let data = ''; res.on('data', d => data += d);
-      res.on('end', () => { try { const j = JSON.parse(data); j.id ? resolve(j.id) : reject(new Error('Invalid Token')); } catch (e) { reject(e); } });
-    }).on('error', reject);
-  });
-}
-
-const bot = new Client({ intents: [GatewayIntentBits.Guilds] });
-const sessions = new Map();
-
-bot.once(Events.ClientReady, async c => {
-  console.log(`ALOOZ Bot online: ${c.user.tag}`);
-  try {
-    const clientId = await getClientId(CFG.token);
-    const rest = new REST({ version: '10' }).setToken(CFG.token);
-    await rest.put(Routes.applicationCommands(clientId), { body: commandDefs });
-    console.log('Slash commands registered.');
-  } catch (err) { console.error('Command registration failed:', err.message); }
-});
-
-bot.on(Events.InteractionCreate, async i => {
-  if (!i.isChatInputCommand()) return;
-  const uid = i.user.id, name = i.commandName;
-  const fail = async msg => {
-    const p = { content: `❌ ${msg}`, ephemeral: true };
-    if (i.deferred || i.replied) return i.followUp(p);
-    return i.reply(p);
-  };
-  try {
-    if (name === 'ping') return i.reply({ content: `🏓 Pong • ${bot.ws.ping}ms`, ephemeral: true });
-    if (name === 'help') return i.reply({ content: '**ALOOZ HOSTING**\n' + Object.keys(OPS).map(x => '`/' + x + '`').join(', '), ephemeral: true });
-    if (['vps-add','vps-assign','vps-unassign','vps-remove'].includes(name) && !isStaff(uid)) return fail('Owner/Admin only.');
-
-    if (name === 'vps-add') {
-      const id = i.options.getString('id').trim(), host = i.options.getString('host').trim();
-      const username = i.options.getString('username').trim(), keyPath = path.resolve(i.options.getString('key-path').trim());
-      const label = i.options.getString('label').trim().slice(0, 80), port = i.options.getInteger('port') || 22;
-      if (!validId(id) || !validHost(host)) throw new Error('Invalid ID or Host.');
-      if (!/^[a-z_][a-z0-9_-]{0,31}$/i.test(username)) throw new Error('Invalid username.');
-      if (!fs.existsSync(keyPath) || !fs.statSync(keyPath).isFile()) throw new Error('Key file not found.');
-      const server = { id, host, port, username, keyPath, label, users: [], createdBy: uid };
-      const conn = await sshConnect(server); conn.end();
-      const db = dbRead();
-      if (db.servers.some(s => s.id === id)) throw new Error('ID exists.');
-      db.servers.push(server); dbWrite(db); audit(uid, 'vps-add', id);
-      return i.reply({ content: `✅ Added **${label}** (\`${id}\`).`, ephemeral: true });
-    }
-    if (name === 'vps-list') {
-      const items = dbRead().servers.filter(s => canUse(s, uid));
-      return i.reply({ content: items.length ? items.map(s => `• **${s.label}** — \`${s.id}\` — \`${s.host}:${s.port}\``).join('\n') : 'No VPS.', ephemeral: true });
-    }
-    if (name === 'vps-info') {
-      await i.deferReply({ ephemeral: true });
-      const s = getServer(i.options.getString('id'));
-      if (!s || !canUse(s, uid)) throw new Error('No access.');
-      const cmd = "hostname; . /etc/os-release 2>/dev/null; echo $PRETTY_NAME; uname -r; uptime -p 2>/dev/null; free -h | awk '/Mem:/ {print $3 \"/\" $2}'; df -h / | awk 'NR==2 {print $3 \"/\" $2}'";
-      const r = await sshExec(s, cmd);
-      return i.editReply({ embeds: [new EmbedBuilder().setTitle(`🖥️ ${s.label}`).setDescription('```text\n' + r.stdout.slice(0, 1700) + '\n```').setColor(0x5865F2)] });
-    }
-    if (name === 'vps-assign' || name === 'vps-unassign') {
-      const id = i.options.getString('id'), user = i.options.getUser('user');
-      const db = dbRead(), s = db.servers.find(x => x.id === id);
-      if (!s) throw new Error('Not found.');
-      s.users = s.users || [];
-      if (name === 'vps-assign' && !s.users.includes(user.id)) s.users.push(user.id);
-      if (name === 'vps-unassign') s.users = s.users.filter(x => x !== user.id);
-      dbWrite(db); audit(uid, name, `${id}->${user.id}`);
-      return i.reply({ content: `✅ ${name === 'vps-assign' ? 'Assigned' : 'Revoked'} <@${user.id}> on \`${id}\`.`, ephemeral: true, allowedMentions: { users: [user.id] } });
-    }
-    if (name === 'vps-remove') {
-      const id = i.options.getString('id'), db = dbRead();
-      const before = db.servers.length; db.servers = db.servers.filter(s => s.id !== id);
-      if (before === db.servers.length) throw new Error('Not found.');
-      dbWrite(db); audit(uid, 'vps-remove', id);
-      return i.reply({ content: `✅ Removed \`${id}\`.`, ephemeral: true });
-    }
-    if (name === 'sshx') {
-      await i.deferReply({ ephemeral: true });
-      const s = getServer(i.options.getString('id'));
-      if (!s || !canUse(s, uid)) throw new Error('No access.');
-      const session = await startSSHX(s);
-      const key = `${uid}:${s.id}:${Date.now()}`;
-      sessions.set(key, { userId: uid, conn: session.conn, stream: session.stream });
-      return i.editReply({ content: `🔐 **SSHX**: ${session.url}` });
-    }
-    if (OPS[name]) {
-      const op = OPS[name], s = getServer(i.options.getString('id'));
-      if (!s || !canUse(s, uid)) throw new Error('No access.');
-      if (op.staff && !isStaff(uid)) throw new Error('Staff only.');
-      let command = op.cmd;
-      if (op.service) {
-        const service = i.options.getString('service').trim();
-        if (!/^[A-Za-z0-9_.@-]{1,80}$/.test(service)) throw new Error('Invalid service.');
-        if (op.cmd === 'logs') command = `journalctl -u '${service}' -n 35 --no-pager 2>&1 || tail -n 35 /var/log/syslog`;
-        else command = `systemctl ${op.cmd} '${service}' 2>&1 || service '${service}' ${op.cmd} 2>&1`;
-      }
-      if (op.ping) {
-        const host = i.options.getString('host').trim();
-        command = op.cmd === 'ping' ? `ping -c 4 -W 2 '${host}'` : `(traceroute -m 12 -w 1 '${host}' 2>&1 || tracepath -m 12 '${host}' 2>&1)`;
-      }
-      if (op.reboot && i.options.getString('confirm') !== 'REBOOT') throw new Error('Type REBOOT.');
-      await i.deferReply({ ephemeral: true });
-      const r = await sshExec(s, command);
-      return i.editReply({ embeds: [new EmbedBuilder().setTitle(`ALOOZ • ${name}`).setDescription('```text\n' + (r.stdout || r.stderr || '(no output)').slice(0, 1750) + '\n```').setColor(r.code === 0 ? 0x2ECC71 : 0xE67E22)] });
-    }
-  } catch (e) {
-    console.error(e);
-    return fail(e.message || 'Error.');
-  }
-});
-
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
-
-bot.login(CFG.token).catch(err => { console.error('Login failed:', err.message); process.exit(1); });
-//__ALOOZ_BOT_SOURCE_END__
-ALOOZ_BOT_SOURCE
-
-node --check "$APP_DIR/bot.js" || { echo -e "\033[91m❌ Syntax error!\033[0m"; exit 1; }
-
-echo -e "\033[93m[4/5] Configuring Environment & Dependencies...\033[0m"
-cat > "$APP_DIR/.env" <<EOF
-DISCORD_TOKEN=$BOT_TOKEN
-OWNER_ID=$OWNER_ID
-DATA_FILE=./data/database.json
-SSH_READY_TIMEOUT_MS=20000
-SSH_COMMAND_TIMEOUT_MS=30000
-SSHX_INSTALL_TIMEOUT_MS=120000
-MAX_SSHX_SESSIONS_PER_USER=2
-EOF
-chmod 600 "$APP_DIR/.env"
-
-cat > "$APP_DIR/package.json" <<'EOF'
-{"name":"alooz-vps-deploy-bot","version":"1.0.0","private":true,"main":"bot.js","engines":{"node":">=20"},"dependencies":{"discord.js":"^14.27.0","dotenv":"^16.4.7","ssh2":"^1.16.0"}}
-EOF
+mkdir -p "$APP_DIR"
+cp "$(dirname "$0")/bot.js" "$APP_DIR/bot.js"
 cd "$APP_DIR"
-npm install --omit=dev >/dev/null 2>&1 || { echo -e "\033[91m❌ NPM Install failed!\033[0m"; exit 1; }
+npm init -y >/dev/null
+npm install --omit=dev discord.js@14
 
-echo -e "\033[93m[5/5] Setting up Service & Panel (Non-Systemd)...\033[0m"
+read -r -p "Discord Bot Token: " BOT_TOKEN
+read -r -p "Discord Owner User ID: " OWNER_ID
+read -r -p "Discord Application ID: " APP_ID
+read -r -p "Guild ID for instant command updates (optional, Enter for global): " GUILD_ID
 
-cat > /usr/local/bin/alooz-start <<'START'
-#!/bin/bash
-cd /opt/alooz-vps-deploy-bot
-nohup node bot.js > bot.log 2>&1 &
-echo $! > /opt/alooz-vps-deploy-bot/bot.pid
-echo "Bot started (PID: $(cat /opt/alooz-vps-deploy-bot/bot.pid))"
-START
-chmod +x /usr/local/bin/alooz-start
-
-cat > /usr/local/bin/alooz-stop <<'STOP'
-#!/bin/bash
-if [ -f /opt/alooz-vps-deploy-bot/bot.pid ]; then
-  kill $(cat /opt/alooz-vps-deploy-bot/bot.pid) 2>/dev/null || true
-  rm -f /opt/alooz-vps-deploy-bot/bot.pid
-  echo "Bot stopped."
-else
-  echo "Bot not running."
-  pkill -f 'alooz-vps-deploy-bot/bot.js' 2>/dev/null || true
+if [[ -z "$BOT_TOKEN" || -z "$OWNER_ID" || -z "$APP_ID" ]]; then
+  echo "Token, Owner ID and Application ID are required."
+  exit 1
 fi
-STOP
-chmod +x /usr/local/bin/alooz-stop
+if ! [[ "$OWNER_ID" =~ ^[0-9]{17,20}$ && "$APP_ID" =~ ^[0-9]{17,20}$ ]]; then
+  echo "Owner ID and Application ID must be valid Discord snowflake IDs."
+  exit 1
+fi
 
-(crontab -l 2>/dev/null || true; echo "*/5 * * * * pgrep -f 'alooz-vps-deploy-bot/bot.js' >/dev/null || /usr/local/bin/alooz-start") | crontab -
+export BOT_TOKEN OWNER_ID APP_ID GUILD_ID
+node <<'NODE'
+const fs = require("fs");
+fs.writeFileSync("config.json", JSON.stringify({
+  token: process.env.BOT_TOKEN,
+  ownerId: process.env.OWNER_ID,
+  applicationId: process.env.APP_ID,
+  guildId: process.env.GUILD_ID || ""
+}, null, 2), { mode: 0o600 });
+NODE
+unset BOT_TOKEN
 
-service cron restart >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+cat >/etc/systemd/system/${SERVICE}.service <<EOF
+[Unit]
+Description=ALOOZ HOSTING VPS Deploy Discord Bot
+After=network-online.target
+Wants=network-online.target
 
-cat > /usr/local/bin/alooz-panel <<'PANEL'
-#!/usr/bin/env bash
-APP_DIR="/opt/alooz-vps-deploy-bot"
-ENV_FILE="$APP_DIR/.env"
-INSTALLER_URL="__INSTALLER_URL__"
+[Service]
+Type=simple
+WorkingDirectory=${APP_DIR}
+ExecStart=$(command -v node) ${APP_DIR}/bot.js
+Restart=always
+RestartSec=5
+User=root
+Environment=NODE_ENV=production
+NoNewPrivileges=true
+PrivateTmp=true
 
-need_root() { [[ $EUID -eq 0 ]] || { echo 'Run: sudo alooz-panel'; exit 1; }; }
-pause() { echo; read -rp 'Press Enter to continue...' _; }
+[Install]
+WantedBy=multi-user.target
+EOF
 
-while true; do
-  clear 2>/dev/null || true
-  printf '\033[96m'
-  echo '=========================================='
-  echo '       A L O O Z   H O S T I N G'
-  echo '=========================================='
-  printf '\033[0m'
-  echo ' [1] Reset Owner ID & Bot Token'
-  echo ' [2] Bot Status'
-  echo ' [3] Restart Bot'
-  echo ' [4] Update Bot'
-  echo ' [5] Uninstall Full System'
-  echo ' [0] Exit'
-  echo '=========================================='
-  read -rp 'Select option: ' choice
-  case "$choice" in
-    1)
-      need_root
-      read -rsp 'New Discord Bot Token: ' token; echo
-      read -rp 'New Owner Discord User ID: ' owner
-      if [[ -z "$token" || ! "$owner" =~ ^[0-9]{17,20}$ ]]; then echo 'Invalid.'; pause; continue; fi
-      python3 - "$ENV_FILE" "$token" "$owner" <<'PYENV'
-import sys
-p, token, owner = sys.argv[1:]
-lines=open(p,encoding='utf-8').read().splitlines()
-vals={'DISCORD_TOKEN':token,'OWNER_ID':owner}
-seen=set(); out=[]
-for line in lines:
-    if '=' in line and not line.lstrip().startswith('#'):
-        k=line.split('=',1)[0]
-        if k in vals: out.append(k+'='+vals[k]); seen.add(k); continue
-    out.append(line)
-for k,v in vals.items():
-    if k not in seen: out.append(k+'='+v)
-open(p,'w',encoding='utf-8').write('\n'.join(out)+'\n')
-PYENV
-      chmod 600 "$ENV_FILE"
-      /usr/local/bin/alooz-stop >/dev/null 2>&1; /usr/local/bin/alooz-start
-      echo -e "\033[92m✅ Credentials updated; bot restarted.\033[0m"
-      pause
-      ;;
-    2)
-      if pgrep -f 'alooz-vps-deploy-bot/bot.js' >/dev/null; then
-        echo -e "\033[92m✅ Bot is RUNNING (PID: $(pgrep -f 'alooz-vps-deploy-bot/bot.js'))\033[0m"
-        echo "--- Last 15 log lines ---"
-        tail -n 15 "$APP_DIR/bot.log" 2>/dev/null || echo "No log file found."
-      else
-        echo -e "\033[91m❌ Bot is STOPPED.\033[0m"
-      fi
-      pause
-      ;;
-    3)
-      need_root
-      /usr/local/bin/alooz-stop >/dev/null 2>&1
-      /usr/local/bin/alooz-start
-      echo -e "\033[92m✅ Bot Restarted.\033[0m"
-      pause
-      ;;
-    4)
-      need_root
-      echo 'Fetching latest update...'
-      tmp="$APP_DIR/installer-update.sh"
-      curl -fsSL --retry 3 "$INSTALLER_URL" -o "$tmp"
-      newbot="$APP_DIR/bot.js.new"
-      awk '/^\/\/__ALOOZ_BOT_SOURCE_START__$/{copy=1;next}/^\/\/__ALOOZ_BOT_SOURCE_END__$/{copy=0}copy' "$tmp" > "$newbot"
-      rm -f "$tmp"
-      if [[ ! -s "$newbot" ]]; then rm -f "$newbot"; echo 'Could not extract bot source.'; pause; continue; fi
-      node --check "$newbot"
-      mv "$newbot" "$APP_DIR/bot.js"
-      cd "$APP_DIR"; npm install --omit=dev >/dev/null 2>&1
-      /usr/local/bin/alooz-stop >/dev/null 2>&1; /usr/local/bin/alooz-start
-      echo -e "\033[92m✅ Bot updated.\033[0m"
-      pause
-      ;;
-    5)
-      need_root
-      echo -e "\033[91mWARNING: This will permanently delete the bot, database, and tokens.\033[0m"
-      read -rp 'Type DELETE ALOOZ to confirm: ' confirm
-      if [[ "$confirm" == 'DELETE ALOOZ' ]]; then
-        /usr/local/bin/alooz-stop >/dev/null 2>&1
-        crontab -l 2>/dev/null | grep -v '/usr/local/bin/alooz-start' | crontab -
-        rm -f /usr/local/bin/alooz-start /usr/local/bin/alooz-stop /usr/local/bin/alooz-panel
-        rm -rf "$APP_DIR"
-        echo -e "\033[92m✅ ALOOZ VPS Deploy Bot completely removed.\033[0m"
-        exit 0
-      else
-        echo 'Uninstall cancelled.'
-      fi
-      pause
-      ;;
-    0) exit 0 ;;
-    *) echo 'Invalid option.'; pause ;;
-  esac
-done
-PANEL
+chmod 600 "$APP_DIR/config.json"
+systemctl daemon-reload
+systemctl enable --now "$SERVICE"
 
-sed -i "s|__INSTALLER_URL__|$GITHUB_INSTALLER_URL|g" /usr/local/bin/alooz-panel
-chmod 755 /usr/local/bin/alooz-panel
-
-/usr/local/bin/alooz-start >/dev/null 2>&1
-
-echo -e "\n\033[92m✓ ALOOZ HOSTING INSTALLED SUCCESSFULLY!\033[0m"
-echo -e "Launching Management Panel in 2 seconds..."
+echo
+echo "Installation complete. Checking service..."
 sleep 2
-exec alooz-panel
+systemctl --no-pager --full status "$SERVICE" || true
+
+management_panel() {
+  while true; do
+    echo
+    echo "╔══════════════════════════════════════════════╗"
+    echo "║          ALOOZ HOSTING MANAGEMENT            ║"
+    echo "╠══════════════════════════════════════════════╣"
+    echo "║ 1. Reset Owner and Bot Token                 ║"
+    echo "║ 2. Restart Bot                               ║"
+    echo "║ 3. Bot Status                                ║"
+    echo "║ 4. Reinstall Full Bot System                 ║"
+    echo "║ 5. Uninstall Full Bot System                 ║"
+    echo "║ 6. VPS Resource                              ║"
+    echo "║ 7. Update Full Bot System                    ║"
+    echo "║ 0. Exit                                      ║"
+    echo "╚══════════════════════════════════════════════╝"
+    read -r -p "Select option: " choice
+    case "$choice" in
+      1)
+        read -r -p "New Discord Bot Token: " NEW_TOKEN
+        read -r -p "New Discord Owner User ID: " NEW_OWNER
+        read -r -p "Discord Application ID: " NEW_APP
+        read -r -p "Guild ID (optional): " NEW_GUILD
+        if [[ -n "$NEW_TOKEN" && "$NEW_OWNER" =~ ^[0-9]{17,20}$ && "$NEW_APP" =~ ^[0-9]{17,20}$ ]]; then
+          NEW_TOKEN="$NEW_TOKEN" NEW_OWNER="$NEW_OWNER" NEW_APP="$NEW_APP" NEW_GUILD="$NEW_GUILD" node -e '
+            const fs=require("fs");
+            fs.writeFileSync(process.argv[1],JSON.stringify({
+              token:process.env.NEW_TOKEN,ownerId:process.env.NEW_OWNER,
+              applicationId:process.env.NEW_APP,guildId:process.env.NEW_GUILD||""
+            },null,2),{mode:0o600});
+          ' "$APP_DIR/config.json"
+          systemctl restart "$SERVICE"
+          echo "Credentials updated."
+        else echo "Invalid input; credentials unchanged."; fi
+        ;;
+      2) systemctl restart "$SERVICE"; echo "Restart requested."; ;;
+      3) systemctl --no-pager --full status "$SERVICE" || true
+         echo "Recent logs:"
+         journalctl -u "$SERVICE" -n 12 --no-pager || true ;;
+      4)
+        echo "This reinstalls the bot application only; it does NOT reinstall the VPS operating system."
+        read -r -p "Type REINSTALL to continue: " confirm
+        if [[ "$confirm" == "REINSTALL" ]]; then
+          systemctl stop "$SERVICE" || true
+          cd "$APP_DIR"
+          npm install --omit=dev discord.js@14
+          systemctl start "$SERVICE"
+          echo "Bot application reinstalled. Existing config preserved."
+        fi ;;
+      5)
+        echo "This removes only ALOOZ bot files and its systemd service, not the VPS or user data."
+        read -r -p "Type UNINSTALL to continue: " confirm
+        if [[ "$confirm" == "UNINSTALL" ]]; then
+          systemctl disable --now "$SERVICE" || true
+          rm -f "/etc/systemd/system/${SERVICE}.service"
+          systemctl daemon-reload
+          rm -rf "$APP_DIR"
+          echo "ALOOZ bot system removed."
+          exit 0
+        fi ;;
+      6)
+        echo "=== CPU ==="; nproc
+        echo "=== RAM ==="; free -h
+        echo "=== DISK ==="; df -hT
+        echo "=== LOAD ==="; uptime
+        echo "=== VIRTUALIZATION ==="; detect_virtualization ;;
+      7)
+        echo "Update dependencies and restart the bot."
+        cd "$APP_DIR"
+        npm install --omit=dev discord.js@14
+        systemctl restart "$SERVICE"
+        echo "Update completed." ;;
+      0) echo "Management panel closed."; break ;;
+      *) echo "Invalid option." ;;
+    esac
+  done
+}
+
+management_panel
