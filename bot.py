@@ -5,6 +5,7 @@ Each VPS is a PRoot root filesystem running under its own unprivileged Linux use
 The bot itself runs as root and never touches files inside a VPS as root.
 """
 import asyncio
+import functools
 import grp
 import hashlib
 import io
@@ -18,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -42,6 +44,8 @@ GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 HOST_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG": "C.UTF-8", "TERM": "xterm-256color"}
 OS_LIST = ("ubuntu22", "ubuntu24", "alpine")
+SSHX_GUEST = "/usr/local/bin/sshx"  # path inside the VPS
+HOST_CA = Path("/etc/ssl/certs/ca-certificates.crt")
 
 BANNER = r"""
     _    _      ___   ___  _____
@@ -120,6 +124,16 @@ def proot_bin():
     return shutil.which("proot") or "/usr/local/bin/proot"
 
 
+@functools.lru_cache(maxsize=None)
+def proot_flags(binary):
+    """Optional PRoot flags: older builds do not know --kill-on-exit."""
+    try:
+        r = subprocess.run([binary, "--help"], capture_output=True, text=True, errors="replace", timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    return ("--kill-on-exit",) if "--kill-on-exit" in r.stdout + r.stderr else ()
+
+
 def guest_shell(v):
     return "/bin/sh" if v["os"] == "alpine" else "/bin/bash"
 
@@ -137,7 +151,7 @@ def host_env(v):
 
 
 def proot_argv(v, argv):
-    return [proot_bin(), "-0", "--kill-on-exit", "-r", str(rootfs(v)),
+    return [proot_bin(), "-0", *proot_flags(proot_bin()), "-r", str(rootfs(v)),
             "-b", "/dev", "-b", "/proc", "-b", "/sys", "-w", "/root",
             "/usr/bin/env", "-i", "HOME=/root", "USER=root", f"PATH={GUEST_PATH}",
             "TERM=xterm-256color", "LANG=C.UTF-8", f"HOSTNAME={v['name']}", *argv]
@@ -353,7 +367,7 @@ async def build_vps(v):
         raise AloozError(f"Image extract failed: {out.decode(errors='replace')[-400:]}")
     code, out = await guest(v, ["/bin/sh", "-c", GUEST_SETUP, "_", v["name"]], timeout=120)
     if code:
-        raise AloozError("PRoot could not run on this host (ptrace may be blocked): "
+        raise AloozError("PRoot could not run on this host: "
                          + out.decode(errors="replace")[-400:])
 
 
@@ -415,6 +429,87 @@ async def ssh_strings(v):
         _, out = await as_user(v, ["tmate", "-S", sock(v), "display", "-p", "#{tmate_%s}" % key], timeout=10)
         result[key] = out.decode(errors="replace").strip()
     return result
+
+
+def download_sshx():
+    dest = CACHE_DIR / "sshx"
+    if dest.exists():
+        return dest.read_bytes()
+    data = fetch_url(f"https://sshx.s3.amazonaws.com/sshx-{arch()[1]}-unknown-linux-musl.tar.gz")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        member = next((m for m in tar.getmembers() if m.isfile() and os.path.basename(m.name) == "sshx"), None)
+        if not member:
+            raise AloozError("The sshx download did not contain the program.")
+        binary = tar.extractfile(member).read()
+    part = dest.with_suffix(".part")
+    part.write_bytes(binary)
+    os.replace(part, dest)
+    return binary
+
+
+def sshx_pids(v):
+    pids = []
+    for pid, _, _ in uid_processes(v["uid"]):
+        try:
+            if SSHX_GUEST.encode() in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+                pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def sshx_link(log):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", log.read_text(errors="replace")) if log.exists() else ""
+    found = re.search(r"https://sshx\.io/s/[A-Za-z0-9_\-]+#[A-Za-z0-9_\-,]+", text)
+    return found.group(0) if found else None
+
+
+async def put_file(v, path, data, mode):
+    """Write a file inside the VPS, as the VPS user."""
+    script = 'mkdir -p "$(dirname "$1")" && rm -f "$1" && cat > "$1" && chmod "$2" "$1"'
+    code, out = await guest(v, ["/bin/sh", "-c", script, "_", path, mode], stdin=data, timeout=180)
+    if code:
+        raise AloozError(out.decode(errors="replace")[-400:])
+
+
+async def start_sshx(v):
+    if not await is_running(v):
+        raise AloozError("VPS is stopped. Start it first.")
+    log = vdir(v) / "sshx.log"  # root owned folder, the VPS user cannot replace this file
+    if sshx_pids(v) and (link := sshx_link(log)):
+        return link
+    stop_sshx(v)
+    await put_file(v, SSHX_GUEST, await asyncio.to_thread(download_sshx), "755")
+    env = [f"SHELL={guest_shell(v)}"]
+    if HOST_CA.exists():  # minimal images ship without CA certificates
+        await put_file(v, "/etc/alooz-ca.crt", HOST_CA.read_bytes(), "644")
+        env.append("SSL_CERT_FILE=/etc/alooz-ca.crt")
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        proc = subprocess.Popen(
+            limits_prefix(v) + proot_argv(v, ["/usr/bin/env", *env, SSHX_GUEST, "--quiet"]),
+            stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=host_env(v), cwd="/",
+            start_new_session=True, preexec_fn=cpu_setter(v))
+    for _ in range(80):
+        await asyncio.sleep(0.5)
+        if link := sshx_link(log):
+            return link
+        if proc.poll() is not None:
+            break
+    error = log.read_text(errors="replace")[-600:]
+    stop_sshx(v)
+    raise AloozError(f"sshx did not give a link. {error or 'Check outbound internet on this host.'}")
+
+
+def stop_sshx(v):
+    pids = sshx_pids(v)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    (vdir(v) / "sshx.log").unlink(missing_ok=True)
+    return len(pids)
 
 
 async def disk_mb(v):
@@ -716,6 +811,24 @@ async def c_sshview(ctx, vps_id: int):
 @cmd("webview", "Access", "Read-only web terminal link")
 async def c_webview(ctx, vps_id: int):
     await send_access(ctx, vps_id, "web_ro", "👀 Read-only web")
+
+
+@cmd("sshx", "Access", "Get an sshx web terminal link (private)")
+async def c_sshx(ctx, vps_id: int):
+    v = get_vps(ctx, vps_id)
+    async with lock(vps_id):
+        link = await start_sshx(v)
+    log_action(v, ctx.author.id, "sshx")
+    await private(ctx, f"🌐 sshx · VPS #{vps_id}",
+                  f"{link}\n\nAnyone with this link controls the VPS. Close it with `sshxstop {vps_id}`.")
+
+
+@cmd("sshxstop", "Access", "Close the sshx web terminal")
+async def c_sshxstop(ctx, vps_id: int):
+    v = get_vps(ctx, vps_id)
+    async with lock(vps_id):
+        count = stop_sshx(v)
+    await ok(ctx, "sshx closed. The old link no longer works." if count else "sshx was not running.")
 
 
 @cmd("regenssh", "Access", "Revoke old SSH links and make new ones")
